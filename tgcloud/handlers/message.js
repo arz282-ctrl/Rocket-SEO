@@ -13,6 +13,7 @@ const HELP_TEXT = [
   '<b>Commands</b>',
   '/add &lt;url&gt; — Track a URL for automatic weekly audits + run baseline',
   '/audit &lt;url&gt; — Run a one-off instant audit (or just paste any URL)',
+  '/status — Check your tracked sites, latest results &amp; pending approvals',
   '/list — List your tracked URLs',
   '/history &lt;site_id&gt; — View recent audit snapshots &amp; diffs',
   '/approvals — View pending human-approval remediation proposals',
@@ -154,6 +155,50 @@ export default async function (message) {
     });
 
     await reply({ text: `Queued ${mode} audit for ${url}...` });
+    return;
+  }
+
+  if (cmd === '/status') {
+    const activeSites = await db
+      .select()
+      .from(sites)
+      .where(and(eq(sites.chatId, chatId), eq(sites.active, 1)))
+      .all();
+
+    const pendingApprovals = await db
+      .select()
+      .from(approvals)
+      .where(and(eq(approvals.chatId, chatId), eq(approvals.status, 'pending')))
+      .all();
+
+    const lines = [
+      '<b>Your Weekly SEO Auditor Status</b>',
+      `• Tracked sites: <b>${activeSites.length}</b>`,
+      `• Pending approvals: <b>${pendingApprovals.length}</b>`,
+      `• LLM mode available: <b>${isLlmConfigured(SECRETS) ? 'Yes' : 'No (evidence-only)'}</b>`,
+      '• Weekly sweep: <b>Mondays 03:00 UTC (09:00 UTC+6)</b>',
+    ];
+
+    if (activeSites.length > 0) {
+      lines.push('', '<b>Latest per site</b>');
+      for (const s of activeSites.slice(0, 10)) {
+        const last = await db
+          .select()
+          .from(audits)
+          .where(eq(audits.siteId, s.id))
+          .orderBy(desc(audits.id))
+          .limit(1)
+          .get();
+        const statusStr = last
+          ? `HTTP ${last.statusCode ?? 'ERR'} · ${last.issueCount} issue(s), ${last.warningCount} warning(s)`
+          : 'no audit yet';
+        lines.push(`• <b>#${s.id}</b> ${escapeHtml(s.url)} — ${escapeHtml(statusStr)}`);
+      }
+    } else {
+      lines.push('', 'Paste any URL or send /add https://example.com to start tracking.');
+    }
+
+    await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
     return;
   }
 

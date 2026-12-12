@@ -78,6 +78,32 @@ export function evaluateDeterministicSignals(evidence) {
       summary: 'No <link rel="canonical"> found in raw HTML',
       proposal: `Add an absolute self-referencing canonical tag pointing to ${evidence.final_url} if this is the canonical URL.`,
     });
+  } else if (evidence.final_url) {
+    try {
+      const canonUrl = new URL(evidence.canonical, evidence.final_url);
+      const finalUrl = new URL(evidence.final_url);
+      const normPath = (p) => (p === '/' ? '/' : p.replace(/\/+$/, ''));
+      const hostDiff = canonUrl.host.toLowerCase() !== finalUrl.host.toLowerCase();
+      const protoDiff = canonUrl.protocol.toLowerCase() !== finalUrl.protocol.toLowerCase();
+      const pathDiff = normPath(canonUrl.pathname) !== normPath(finalUrl.pathname);
+      if (hostDiff || protoDiff || pathDiff) {
+        warnings.push({
+          code: 'CANON-002',
+          category: 'canonical_tags',
+          severity: 'medium',
+          summary: `Canonical (${evidence.canonical}) differs from final URL (${evidence.final_url})`,
+          proposal: `Confirm your primary canonical host/URL and add a 301 redirect or align <link rel="canonical"> so both match.`,
+        });
+      }
+    } catch {
+      warnings.push({
+        code: 'CANON-002',
+        category: 'canonical_tags',
+        severity: 'medium',
+        summary: `Canonical tag is not a valid URL (${evidence.canonical})`,
+        proposal: `Fix <link rel="canonical"> to use an absolute HTTPS URL.`,
+      });
+    }
   }
 
   if (!evidence.viewport) {

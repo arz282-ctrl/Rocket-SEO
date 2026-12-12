@@ -114,6 +114,7 @@ const BOT_COMMANDS = [
   { command: 'start', description: 'Show welcome & command list' },
   { command: 'add', description: 'Track a URL for weekly SEO audits' },
   { command: 'audit', description: 'Run an instant SEO audit on a URL' },
+  { command: 'status', description: 'Check your tracked sites & latest audit status' },
   { command: 'list', description: 'List tracked URLs' },
   { command: 'history', description: 'View recent audit snapshots & diffs' },
   { command: 'approvals', description: 'View pending remediation approvals' },
@@ -129,6 +130,7 @@ const HELP_TEXT = [
   '<b>Commands</b>',
   '/add &lt;url&gt; — Track a URL for automatic weekly audits + run baseline',
   '/audit &lt;url&gt; — Run a one-off instant audit (or just paste any URL)',
+  '/status — Check your tracked sites, latest results &amp; pending approvals',
   '/list — List your tracked URLs',
   '/history &lt;site_id&gt; — View recent audit snapshots &amp; diffs',
   '/approvals — View pending human-approval remediation proposals',
@@ -350,6 +352,41 @@ async function handleMessage(message) {
 
     await reply({ text: `Auditing ${url} (${mode} mode)...` });
     runAuditJob({ siteId: tracked?.id ?? null, chatId, threadId, url, mode });
+    return;
+  }
+
+  if (cmd === '/status') {
+    const activeSites = db
+      .prepare('SELECT id, url, mode FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
+      .all(chatId);
+    const pendingCount = db
+      .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE chat_id = ? AND status = 'pending'")
+      .get(chatId)?.cnt ?? 0;
+
+    const lines = [
+      '<b>Your Weekly SEO Auditor Status</b>',
+      `• Tracked sites: <b>${activeSites.length}</b>`,
+      `• Pending approvals: <b>${pendingCount}</b>`,
+      `• LLM mode available: <b>${isLlmConfigured(SECRETS) ? 'Yes' : 'No (evidence-only)'}</b>`,
+      '• Weekly sweep: <b>Mondays 03:00 UTC (09:00 UTC+6)</b>',
+    ];
+
+    if (activeSites.length > 0) {
+      lines.push('', '<b>Latest per site</b>');
+      for (const s of activeSites.slice(0, 10)) {
+        const last = db
+          .prepare('SELECT status_code, issue_count, warning_count FROM audits WHERE site_id = ? ORDER BY id DESC LIMIT 1')
+          .get(s.id);
+        const statusStr = last
+          ? `HTTP ${last.status_code ?? 'ERR'} · ${last.issue_count} issue(s), ${last.warning_count} warning(s)`
+          : 'no audit yet';
+        lines.push(`• <b>#${s.id}</b> ${escapeHtml(s.url)} — ${escapeHtml(statusStr)}`);
+      }
+    } else {
+      lines.push('', 'Paste any URL or send /add https://example.com to start tracking.');
+    }
+
+    await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
     return;
   }
 
