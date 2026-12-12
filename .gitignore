@@ -1,0 +1,17 @@
+# Telegram Serverless CLI local auth & state
+.tgcloud/
+tgcloud/lib/secrets.js
+
+# Node & Python
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local environment & generated outputs
+.env
+.env.*
+data/
+*.jsonl
+artifacts/
+.DS_Store

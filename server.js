@@ -1,0 +1,605 @@
+#!/usr/bin/env node
+// Standalone zero-dependency Node.js runner for Weekly SEO Auditor.
+// Uses Telegram Bot API long polling + Node's built-in node:sqlite so you can run
+// the bot live immediately while waiting for Telegram Serverless waitlist access.
+//
+// Usage:
+//   TELEGRAM_BOT_TOKEN="your_token" node server.js
+//
+// Never hardcode or commit TELEGRAM_BOT_TOKEN. Rotate it in @BotFather if exposed.
+
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { normalizeUrl, fetchUrlEvidence } from './tgcloud/lib/evidence.js';
+import {
+  evaluateDeterministicSignals,
+  compareAudits,
+  buildRemediationProposals,
+} from './tgcloud/lib/diff.js';
+import { isLlmConfigured, runLiveAudit } from './tgcloud/lib/prompt.js';
+import { validateReportShape } from './tgcloud/lib/validator.js';
+import { formatAuditMessage, buildAuditKeyboard, escapeHtml } from './tgcloud/lib/format.js';
+import { SECRETS as FILE_SECRETS } from './tgcloud/lib/secrets.js';
+
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+if (!BOT_TOKEN) {
+  console.error('Missing TELEGRAM_BOT_TOKEN environment variable.');
+  console.error('Run: TELEGRAM_BOT_TOKEN="your_bot_token" node server.js');
+  process.exit(1);
+}
+
+const SECRETS = {
+  OPENAI_API_BASE: process.env.OPENAI_API_BASE || FILE_SECRETS.OPENAI_API_BASE || '',
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY || FILE_SECRETS.OPENAI_API_KEY || '',
+  OPENAI_MODEL: process.env.OPENAI_MODEL || FILE_SECRETS.OPENAI_MODEL || '',
+  MAX_COMPLETION_TOKENS: Number(
+    process.env.MAX_COMPLETION_TOKENS || FILE_SECRETS.MAX_COMPLETION_TOKENS || 3000
+  ),
+};
+
+const DB_PATH = resolve(process.env.SEO_BOT_DB || './data/seo-auditor.sqlite');
+mkdirSync(dirname(DB_PATH), { recursive: true });
+const db = new DatabaseSync(DB_PATH);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER,
+    url TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    mode TEXT NOT NULL DEFAULT 'evidence',
+    created_at INTEGER DEFAULT (unixepoch())
+  );
+  CREATE TABLE IF NOT EXISTS audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER,
+    chat_id INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    status_code INTEGER,
+    load_ms INTEGER NOT NULL DEFAULT 0,
+    issue_count INTEGER NOT NULL DEFAULT 0,
+    warning_count INTEGER NOT NULL DEFAULT 0,
+    evidence_json TEXT NOT NULL,
+    report_json TEXT,
+    validation_json TEXT,
+    diff_summary TEXT,
+    error TEXT,
+    created_at INTEGER DEFAULT (unixepoch())
+  );
+  CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    audit_id INTEGER NOT NULL,
+    site_id INTEGER,
+    chat_id INTEGER NOT NULL,
+    finding_code TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decided_at INTEGER,
+    created_at INTEGER DEFAULT (unixepoch())
+  );
+  CREATE TABLE IF NOT EXISTS chat_state (
+    chat_id INTEGER PRIMARY KEY,
+    pending_action TEXT,
+    updated_at INTEGER DEFAULT (unixepoch())
+  );
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`);
+
+// Safe migration for existing DBs created before thread_id was added
+try {
+  db.exec('ALTER TABLE sites ADD COLUMN thread_id INTEGER');
+} catch {
+  // column already exists
+}
+
+async function tgApi(method, payload = {}) {
+  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw new Error(`Telegram ${method} failed: ${data.description || res.status}`);
+  }
+  return data.result;
+}
+
+const BOT_COMMANDS = [
+  { command: 'start', description: 'Show welcome & command list' },
+  { command: 'add', description: 'Track a URL for weekly SEO audits' },
+  { command: 'audit', description: 'Run an instant SEO audit on a URL' },
+  { command: 'list', description: 'List tracked URLs' },
+  { command: 'history', description: 'View recent audit snapshots & diffs' },
+  { command: 'approvals', description: 'View pending remediation approvals' },
+  { command: 'mode', description: 'Switch site between evidence & llm mode' },
+  { command: 'sweep', description: 'Audit all tracked sites now' },
+  { command: 'remove', description: 'Stop tracking a site by ID' },
+];
+
+const HELP_TEXT = [
+  '<b>Weekly SEO Auditor</b>',
+  'Evidence-led technical SEO auditing with week-over-week diffs and human-in-the-loop approval.',
+  '',
+  '<b>Commands</b>',
+  '/add &lt;url&gt; — Track a URL for automatic weekly audits + run baseline',
+  '/audit &lt;url&gt; — Run a one-off instant audit (or just paste any URL)',
+  '/list — List your tracked URLs',
+  '/history &lt;site_id&gt; — View recent audit snapshots &amp; diffs',
+  '/approvals — View pending human-approval remediation proposals',
+  '/mode &lt;site_id&gt; &lt;evidence|llm&gt; — Switch audit mode for a site',
+  '/sweep — Run an immediate audit sweep for all your tracked sites',
+  '/remove &lt;site_id&gt; — Stop tracking a site',
+].join('\n');
+
+const URL_LIKE_RE = /^(https?:\/\/)?([a-z0-9-]+\.)+[a-z]{2,}(\/[^\s]*)?$/i;
+
+function setPending(chatId, action) {
+  db.prepare(
+    'INSERT OR REPLACE INTO chat_state (chat_id, pending_action, updated_at) VALUES (?, ?, unixepoch())'
+  ).run(chatId, action);
+}
+
+async function runAuditJob({ siteId = null, chatId, threadId = null, url, mode = 'evidence' }) {
+  const send = (payload) =>
+    tgApi('sendMessage', {
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      ...payload,
+    });
+
+  try {
+    const evidence = await fetchUrlEvidence(url, fetch);
+    const signals = evaluateDeterministicSignals(evidence);
+
+    let previousEvidence = null;
+    if (siteId) {
+      const prevRow = db
+        .prepare('SELECT evidence_json FROM audits WHERE site_id = ? ORDER BY id DESC LIMIT 1')
+        .get(siteId);
+      if (prevRow?.evidence_json) {
+        try {
+          previousEvidence = JSON.parse(prevRow.evidence_json);
+        } catch {
+          previousEvidence = null;
+        }
+      }
+    }
+
+    const diff = compareAudits(evidence, previousEvidence);
+
+    let report = null;
+    let validation = null;
+    let llmError = null;
+    const effectiveMode = mode === 'llm' && isLlmConfigured(SECRETS) ? 'llm' : 'evidence';
+
+    if (effectiveMode === 'llm' && !evidence.fetch_error) {
+      try {
+        const live = await runLiveAudit(url, evidence, SECRETS, fetch);
+        report = live.report;
+        validation = validateReportShape(report, evidence);
+      } catch (err) {
+        llmError = err.message || String(err);
+      }
+    }
+
+    const proposals = buildRemediationProposals(signals, validation?.valid ? report : null);
+
+    const insertAudit = db.prepare(`
+      INSERT INTO audits (
+        site_id, chat_id, url, status_code, load_ms, issue_count, warning_count,
+        evidence_json, report_json, validation_json, diff_summary, error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const auditInfo = insertAudit.run(
+      siteId,
+      chatId,
+      evidence.url || url,
+      evidence.status_code ?? null,
+      evidence.load_ms ?? 0,
+      signals.issues.length,
+      signals.warnings.length,
+      JSON.stringify(evidence),
+      report ? JSON.stringify(report) : null,
+      validation ? JSON.stringify(validation) : null,
+      diff.summary,
+      evidence.fetch_error || llmError || null
+    );
+    const auditId = Number(auditInfo.lastInsertRowid);
+
+    const approvalRecords = [];
+    const insertApproval = db.prepare(`
+      INSERT INTO approvals (audit_id, site_id, chat_id, finding_code, summary, status)
+      VALUES (?, ?, ?, ?, ?, 'pending')
+    `);
+    for (const proposal of proposals) {
+      const info = insertApproval.run(auditId, siteId, chatId, proposal.findingCode, proposal.summary);
+      approvalRecords.push({
+        id: Number(info.lastInsertRowid),
+        findingCode: proposal.findingCode,
+        summary: proposal.summary,
+      });
+    }
+
+    const text = formatAuditMessage({
+      url: evidence.url || url,
+      siteId,
+      mode: effectiveMode,
+      evidence,
+      signals,
+      diff,
+      report,
+      validation,
+      proposals,
+      llmError,
+    });
+    const replyMarkup = buildAuditKeyboard({ siteId, approvalRecords });
+
+    await send({
+      text,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+  } catch (err) {
+    console.error(`Audit job failed for ${url}:`, err);
+    await send({ text: `Audit failed for ${url}: ${err.message}` }).catch(() => {});
+  }
+}
+
+async function handleMessage(message) {
+  const chatId = message?.chat?.id;
+  const threadId = message?.message_thread_id ?? null;
+  const text = (message?.text || '').trim();
+  if (!chatId || !text) return;
+
+  const reply = (payload) =>
+    tgApi('sendMessage', {
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      ...payload,
+    });
+
+  const parts = text.split(/\s+/);
+  let cmd = parts[0].startsWith('/') ? parts[0].split('@')[0].toLowerCase() : null;
+  let arg1 = parts[1] || null;
+  const arg2 = parts[2] || null;
+
+  if (!cmd) {
+    const state = db.prepare('SELECT pending_action FROM chat_state WHERE chat_id = ?').get(chatId);
+    if (state?.pending_action && URL_LIKE_RE.test(parts[0])) {
+      cmd = `/${state.pending_action}`;
+      arg1 = parts[0];
+      setPending(chatId, null);
+    } else if (URL_LIKE_RE.test(parts[0])) {
+      cmd = '/audit';
+      arg1 = parts[0];
+    } else {
+      await reply({ text: 'Paste any URL to audit it, or send /help to see all commands.' });
+      return;
+    }
+  } else {
+    setPending(chatId, null);
+  }
+
+  if (cmd === '/start' || cmd === '/help') {
+    await reply({ text: HELP_TEXT, parse_mode: 'HTML' });
+    return;
+  }
+
+  if (cmd === '/add') {
+    if (!arg1) {
+      setPending(chatId, 'add');
+      await reply({ text: 'Send the URL you want to track (e.g. https://example.com):' });
+      return;
+    }
+    let url;
+    try {
+      url = normalizeUrl(arg1);
+    } catch (err) {
+      await reply({ text: `Invalid URL: ${err.message}` });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM sites WHERE chat_id = ? AND url = ? AND active = 1')
+      .get(chatId, url);
+    if (existing) {
+      await reply({
+        text: `Already tracking ${url} as Site #${existing.id}. Use /audit ${url} for an immediate run.`,
+      });
+      return;
+    }
+
+    const defaultMode = isLlmConfigured(SECRETS) ? 'llm' : 'evidence';
+    const info = db
+      .prepare('INSERT INTO sites (chat_id, thread_id, url, active, mode) VALUES (?, ?, ?, 1, ?)')
+      .run(chatId, threadId, url, defaultMode);
+    const siteId = Number(info.lastInsertRowid);
+
+    await reply({
+      text: `Tracking Site #${siteId} (${url}) in <b>${defaultMode}</b> mode. Running baseline audit now...`,
+      parse_mode: 'HTML',
+    });
+    runAuditJob({ siteId, chatId, threadId, url, mode: defaultMode });
+    return;
+  }
+
+  if (cmd === '/audit') {
+    if (!arg1) {
+      setPending(chatId, 'audit');
+      await reply({ text: 'Send the URL you want to audit (e.g. https://example.com):' });
+      return;
+    }
+    let url;
+    try {
+      url = normalizeUrl(arg1);
+    } catch (err) {
+      await reply({ text: `Invalid URL: ${err.message}` });
+      return;
+    }
+
+    const tracked = db
+      .prepare('SELECT id, mode FROM sites WHERE chat_id = ? AND url = ? AND active = 1')
+      .get(chatId, url);
+    const mode = tracked?.mode || (isLlmConfigured(SECRETS) ? 'llm' : 'evidence');
+
+    await reply({ text: `Auditing ${url} (${mode} mode)...` });
+    runAuditJob({ siteId: tracked?.id ?? null, chatId, threadId, url, mode });
+    return;
+  }
+
+  if (cmd === '/list') {
+    const rows = db
+      .prepare('SELECT id, url, mode FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
+      .all(chatId);
+    if (!rows.length) {
+      await reply({ text: 'No sites tracked yet. Add one with /add https://example.com' });
+      return;
+    }
+    const lines = ['<b>Tracked Sites</b>'];
+    for (const r of rows) {
+      lines.push(`• <b>#${r.id}</b> [${escapeHtml(r.mode)}] ${escapeHtml(r.url)}`);
+    }
+    await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
+    return;
+  }
+
+  if (cmd === '/remove') {
+    const siteId = Number(arg1);
+    if (!Number.isInteger(siteId) || siteId <= 0) {
+      await reply({ text: 'Usage: /remove <site_id>' });
+      return;
+    }
+    db.prepare('UPDATE sites SET active = 0 WHERE id = ? AND chat_id = ?').run(siteId, chatId);
+    await reply({ text: `Stopped tracking Site #${siteId}.` });
+    return;
+  }
+
+  if (cmd === '/mode') {
+    const siteId = Number(arg1);
+    const nextMode = (arg2 || '').toLowerCase();
+    if (!Number.isInteger(siteId) || !['evidence', 'llm'].includes(nextMode)) {
+      await reply({ text: 'Usage: /mode <site_id> <evidence|llm>' });
+      return;
+    }
+    if (nextMode === 'llm' && !isLlmConfigured(SECRETS)) {
+      await reply({
+        text: 'LLM mode requires OPENAI_API_BASE, OPENAI_API_KEY, and OPENAI_MODEL (env vars or tgcloud/lib/secrets.js).',
+      });
+      return;
+    }
+    db.prepare('UPDATE sites SET mode = ? WHERE id = ? AND chat_id = ?').run(nextMode, siteId, chatId);
+    await reply({ text: `Updated Site #${siteId} to ${nextMode} mode.` });
+    return;
+  }
+
+  if (cmd === '/history') {
+    const siteId = Number(arg1);
+    if (!Number.isInteger(siteId) || siteId <= 0) {
+      await reply({ text: 'Usage: /history <site_id>' });
+      return;
+    }
+    const rows = db
+      .prepare(
+        'SELECT id, status_code, issue_count, warning_count, diff_summary FROM audits WHERE site_id = ? AND chat_id = ? ORDER BY id DESC LIMIT 5'
+      )
+      .all(siteId, chatId);
+    if (!rows.length) {
+      await reply({ text: `No audit history yet for Site #${siteId}.` });
+      return;
+    }
+    const lines = [`<b>Recent Audits for Site #${siteId}</b>`];
+    for (const r of rows) {
+      lines.push(
+        `• Run #${r.id} · HTTP ${r.status_code ?? 'ERR'} · ${r.issue_count} issue(s), ${r.warning_count} warning(s) · ${escapeHtml(r.diff_summary || '—')}`
+      );
+    }
+    await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
+    return;
+  }
+
+  if (cmd === '/approvals') {
+    const rows = db
+      .prepare(
+        "SELECT id, finding_code, summary FROM approvals WHERE chat_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 10"
+      )
+      .all(chatId);
+    if (!rows.length) {
+      await reply({ text: 'No pending remediation approvals.' });
+      return;
+    }
+    const lines = ['<b>Pending Human Approvals</b>'];
+    for (const r of rows) {
+      lines.push(`• #${r.id} [<code>${escapeHtml(r.finding_code)}</code>] ${escapeHtml(r.summary)}`);
+    }
+    await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
+    return;
+  }
+
+  if (cmd === '/sweep') {
+    const rows = db
+      .prepare('SELECT id, thread_id, url, mode FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
+      .all(chatId);
+    if (!rows.length) {
+      await reply({ text: 'No active sites to sweep. Use /add <url> first.' });
+      return;
+    }
+    await reply({
+      text: `Running ${rows.length} audit(s) sequentially. Reports will arrive shortly.`,
+    });
+    (async () => {
+      for (const s of rows) {
+        await runAuditJob({
+          siteId: s.id,
+          chatId,
+          threadId: threadId ?? s.thread_id ?? null,
+          url: s.url,
+          mode: s.mode,
+        });
+      }
+    })();
+    return;
+  }
+
+  await reply({ text: 'Paste any URL to audit it, or send /help to see available commands.' });
+}
+
+async function handleCallbackQuery(callbackQuery) {
+  const data = String(callbackQuery?.data || '');
+  const chatId = callbackQuery?.message?.chat?.id;
+  const threadId = callbackQuery?.message?.message_thread_id ?? null;
+  if (!chatId || !data) return;
+
+  const [action, rawId] = data.split(':');
+  const id = Number(rawId);
+
+  if ((action === 'approve' || action === 'reject') && Number.isInteger(id)) {
+    const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+    const record = db
+      .prepare('SELECT id, finding_code, summary FROM approvals WHERE id = ? AND chat_id = ?')
+      .get(id, chatId);
+    if (!record) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'Approval item not found.',
+      });
+      return;
+    }
+
+    db.prepare('UPDATE approvals SET status = ?, decided_at = unixepoch() WHERE id = ?').run(
+      nextStatus,
+      id
+    );
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: `${record.finding_code} marked ${nextStatus}.`,
+    });
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      text: `Human decision recorded: <code>${escapeHtml(record.finding_code)}</code> → <b>${nextStatus.toUpperCase()}</b>\n${escapeHtml(record.summary)}\n\n<i>Reminder: Changes are never auto-deployed without your explicit PR/merge step.</i>`,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  if (action === 'reaudit' && Number.isInteger(id)) {
+    const site = db
+      .prepare('SELECT id, thread_id, url, mode FROM sites WHERE id = ? AND chat_id = ?')
+      .get(id, chatId);
+    if (!site) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'Tracked site not found.',
+      });
+      return;
+    }
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: `Re-audit started for Site #${site.id}.`,
+    });
+    runAuditJob({
+      siteId: site.id,
+      chatId,
+      threadId: threadId ?? site.thread_id ?? null,
+      url: site.url,
+      mode: site.mode,
+    });
+  }
+}
+
+// Weekly automatic sweep: runs every Monday at 03:00 UTC (09:00 UTC+6), once per week.
+function startWeeklyScheduler() {
+  setInterval(async () => {
+    const now = new Date();
+    if (now.getUTCDay() !== 1 || now.getUTCHours() !== 3) return;
+    const weekKey = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}-${now.getUTCDate()}`;
+    const lastRun = db.prepare("SELECT value FROM meta WHERE key = 'last_weekly_sweep'").get();
+    if (lastRun?.value === weekKey) return;
+
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_weekly_sweep', ?)").run(
+      weekKey
+    );
+    const activeSites = db
+      .prepare('SELECT id, chat_id, thread_id, url, mode FROM sites WHERE active = 1 ORDER BY id ASC')
+      .all();
+    console.log(`[weekly-sweep] Running ${activeSites.length} scheduled audit(s) for ${weekKey}`);
+    for (const s of activeSites) {
+      await runAuditJob({
+        siteId: s.id,
+        chatId: s.chat_id,
+        threadId: s.thread_id ?? null,
+        url: s.url,
+        mode: s.mode,
+      });
+    }
+  }, 60_000);
+}
+
+async function pollLoop() {
+  const me = await tgApi('getMe');
+  await tgApi('setMyCommands', { commands: BOT_COMMANDS }).catch((err) => {
+    console.warn('setMyCommands warning:', err.message);
+  });
+  console.log(`Weekly SEO Auditor Bot is LIVE as @${me.username} (SQLite: ${DB_PATH})`);
+  console.log(
+    `LLM mode: ${
+      isLlmConfigured(SECRETS)
+        ? `enabled (${SECRETS.OPENAI_MODEL})`
+        : 'evidence-only (no LLM key configured)'
+    }`
+  );
+  startWeeklyScheduler();
+
+  let offset = 0;
+  while (true) {
+    try {
+      const updates = await tgApi('getUpdates', {
+        offset,
+        timeout: 30,
+        allowed_updates: ['message', 'callback_query'],
+      });
+      for (const update of updates) {
+        offset = update.update_id + 1;
+        if (update.message) {
+          await handleMessage(update.message);
+        } else if (update.callback_query) {
+          await handleCallbackQuery(update.callback_query);
+        }
+      }
+    } catch (err) {
+      console.error('Polling error:', err.message);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+pollLoop().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});

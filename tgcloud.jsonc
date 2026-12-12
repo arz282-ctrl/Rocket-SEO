@@ -1,0 +1,12 @@
+{
+  // Telegram Serverless project configuration (CLI >= 0.3.0)
+  // Run `npx tgcloud status` after `npm install` to verify config & schedules.
+  "schedules": {
+    // Runs every Monday at 03:00 UTC (09:00 UTC+6)
+    "weekly-seo-sweep": {
+      "cron": "0 3 * * 1",
+      "task": "weeklySweep",
+      "input": {}
+    }
+  }
+}
