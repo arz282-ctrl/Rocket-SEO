@@ -286,9 +286,64 @@ Also compile the runner directly:
 python3 -m py_compile dist/skills/technical-seo-audit/scripts/seo_audit_runner.py
 ```
 
+## Telegram Serverless Bot
+
+This repository includes a zero-infrastructure **Telegram Serverless** bot in `tgcloud/` that ports the deterministic HTML/JSON-LD extractor, Core Web Vitals field-vs-lab validator, week-over-week diffing, optional OpenAI-compatible LLM audits, and human-in-the-loop approval buttons directly onto Telegram's V8 isolate + SQLite runtime.
+
+### Bot commands
+
+- `/add <url>` — Track a URL for automatic weekly audits and run a baseline audit immediately.
+- `/audit <url>` — Run an instant one-off evidence-led audit.
+- `/list` — List tracked sites and their audit mode (`evidence` or `llm`).
+- `/history <site_id>` — View recent audit runs and week-over-week diffs.
+- `/approvals` — View pending human-approval remediation proposals.
+- `/mode <site_id> <evidence|llm>` — Switch between deterministic evidence-only and live LLM mode.
+- `/sweep` — Trigger an immediate sweep of all tracked sites.
+- `/remove <site_id>` — Stop tracking a site.
+
+### Option A: Run live right now (zero-dependency Node.js, while on Serverless waitlist)
+
+Requires Node.js 22.5+ (uses built-in `fetch` and `node:sqlite` — no `npm install` needed) and reuses the exact same `tgcloud/lib/` audit engine:
+
+```bash
+TELEGRAM_BOT_TOKEN="your_bot_token" node server.js
+```
+
+### Option B: Deploy to Telegram Serverless (once waitlist access is enabled)
+
+1. Enable Serverless in **@BotFather** (`your bot → Serverless → Turn On`) and copy your **CLI Access token** (`app<id>:<secret>`).
+2. Install the CLI and link your bot:
+   ```bash
+   npm install
+   npx tgcloud login
+   ```
+3. *(Optional, for live LLM mode)* Copy `tgcloud/lib/secrets.example.js` to `tgcloud/lib/secrets.js` (git-ignored) and fill in `OPENAI_API_BASE`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Leave it blank to run in deterministic evidence-only mode.
+4. Check syntax, deploy modules, and apply the SQLite migration:
+   ```bash
+   npm run check:bot
+   npx tgcloud push
+   npx tgcloud migrate
+   ```
+
 ## Repository layout
 
 ```text
+tgcloud/
+  schema.js                  # SQLite tables: sites, audits, approvals
+  handlers/
+    message.js               # Telegram commands (/add, /audit, /list, /history, ...)
+    callback_query.js        # Human-in-the-loop Approve / Reject / Re-audit buttons
+  tasks/
+    runAudit.js              # Background audit, diffing, validation, and notification
+    weeklySweep.js           # Cron-triggered cursor-batched weekly sweep
+  lib/
+    evidence.js              # Pure-JS HTML + JSON-LD + robots/sitemap extractor
+    validator.js             # Conservative CWV field-vs-lab & report shape gate
+    diff.js                  # Deterministic evaluator, weekly diff, proposal builder
+    prompt.js                # Compact system prompt & OpenAI-compatible LLM runner
+    format.js                # Telegram HTML formatter & inline keyboard builder
+    secrets.example.js       # Committed template for optional LLM keys
+tgcloud.jsonc                # Weekly cron schedule config
 dist/
   pack-skills/marketing-seo-pack/SKILL.md
   skills/
