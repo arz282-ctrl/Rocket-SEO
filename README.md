@@ -117,6 +117,46 @@ python3 dist/skills/technical-seo-audit/scripts/seo_audit_runner.py \
   --output artifacts/seo-audit-results.jsonl
 ```
 
+## Import a Google Search Console CSV export
+
+The dependency-free [`scripts/gsc_ingest.py`](scripts/gsc_ingest.py) converts a Search Console performance CSV into normalized JSON evidence for the LLM. It accepts common query and page report headers, including `Top queries`, `Landing Page`, `Clicks`, `Impressions`, `CTR`, and `Position`.
+
+```bash
+python3 scripts/gsc_ingest.py \
+  --input gsc-performance.csv \
+  --output artifacts/gsc-evidence.json \
+  --site-url https://example.com \
+  --start-date 2026-12-01 \
+  --end-date 2026-12-07 \
+  --search-type web \
+  --pretty
+```
+
+The importer requires `Clicks`, `Impressions`, `CTR`, `Position`, and at least one of `Query` or `Page`. It normalizes thousands separators and percentage-formatted CTR values, preserves query/page/device/country/date dimensions when present, calculates click and impression totals, and records the original-to-canonical column mapping.
+
+Invalid headers, invalid numeric cells, invalid dates, duplicate canonical columns, and extra CSV cells produce a structured error on stderr and exit with status `2`. No partial JSON evidence file is written for an invalid input.
+
+Pass the generated JSON to the SEO agent alongside public-page evidence. Keep Search Console performance evidence separate from Core Web Vitals field evidence; clicks, impressions, CTR, and average position do not prove real-user LCP, INP, or CLS measurements.
+
+Run the importer tests without third-party dependencies:
+
+```bash
+python3 - <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "scripts")
+spec = importlib.util.spec_from_file_location("gsc_tests", Path("scripts/test_gsc_ingest.py"))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+for name in sorted(dir(module)):
+    if name.startswith("test_"):
+        getattr(module, name)()
+        print(f"PASS {name}")
+PY
+```
+
 ## How an LLM agent loads and uses these skills
 
 Use this sequence in the host agent or orchestration layer:
