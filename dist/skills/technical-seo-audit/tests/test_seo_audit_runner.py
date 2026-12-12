@@ -74,6 +74,20 @@ def test_cwv_pass_requires_field_data_and_segmentation():
     assert any("field" in error.lower() for error in result["errors"])
 
 
+def test_cwv_negative_field_data_wording_cannot_support_pass():
+    report = {"checklist_results": [{
+        "category": "core_web_vitals",
+        "status": "pass",
+        "evidence": [{
+            "source": "Audit notes",
+            "observation": "Field data was not collected; Lighthouse lab audit reports LCP 1.8s, INP 120ms, CLS 0.04.",
+        }],
+    }]}
+    result = validate_custom_rules(report, {"url": "https://example.com"})
+    assert result["valid"] is False
+    assert any("field" in error.lower() for error in result["errors"])
+
+
 def test_cwv_field_metrics_at_75th_percentile_can_pass():
     report = {"checklist_results": [{
         "category": "core_web_vitals",
