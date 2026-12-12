@@ -310,7 +310,17 @@ def validate_custom_rules(report: Any, evidence: dict[str, Any] | None = None) -
     if cwv:
         text = _evidence_text(cwv)
         status = cwv.get("status")
-        has_field = bool(re.search(r"field|crux|real[ -]?user|rum|search console", text))
+        has_field_terms = bool(re.search(r"field[ -]?(data|evidence)|crux|real[ -]?user|rum", text))
+        has_negative_field_statement = bool(
+            re.search(
+                r"(?:field[ -]?(?:data|evidence)|crux|real[ -]?user|rum)"
+                r"[^.]{0,80}(?:not collected|unavailable|missing|not available|absent|without)"
+                r"|(?:not collected|unavailable|missing|not available|absent|without)"
+                r"[^.]{0,80}(?:field[ -]?(?:data|evidence)|crux|real[ -]?user|rum)",
+                text,
+            )
+        )
+        has_field = has_field_terms and not has_negative_field_statement
         has_lab = bool(re.search(r"lab|lighthouse|synthetic", text))
         has_metrics = bool(re.search(r"\b(lcp|inp|cls)\b", text))
         has_segmentation = bool(re.search(r"75th|percentile|mobile|desktop|template|geograph", text))

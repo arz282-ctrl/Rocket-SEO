@@ -1,0 +1,141 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-13T00:00:00Z_abc123",
+  "site": "https://example.com",
+  "url_scope": "https://example.com/",
+  "policy": {
+    "required_percentile": 75,
+    "required_field_source": true,
+    "allow_lab_only_pass": false,
+    "thresholds": {
+      "LCP": {"value": 2.5, "unit": "s"},
+      "INP": {"value": 200, "unit": "ms"},
+      "CLS": {"value": 0.1, "unit": "score"}
+    }
+  },
+  "evidence": [
+    {
+      "evidence_id": "ev_field_valid_001",
+      "type": "field_performance",
+      "source": "CrUX API",
+      "url": "https://example.com/",
+      "observed_at": "2026-12-13T00:12:00Z",
+      "period": "28-day period ending 2026-12-01",
+      "segment": "mobile",
+      "metric": "LCP",
+      "percentile": 75,
+      "value": 2.1,
+      "unit": "s",
+      "observation": "CrUX mobile p75 LCP is 2.1 seconds for the stated 28-day period.",
+      "limitations": []
+    },
+    {
+      "evidence_id": "ev_field_valid_002",
+      "type": "field_performance",
+      "source": "CrUX API",
+      "url": "https://example.com/",
+      "observed_at": "2026-12-13T00:12:00Z",
+      "period": "28-day period ending 2026-12-01",
+      "segment": "mobile",
+      "metric": "INP",
+      "percentile": 75,
+      "value": 180,
+      "unit": "ms",
+      "observation": "CrUX mobile p75 INP is 180 milliseconds for the stated 28-day period.",
+      "limitations": []
+    },
+    {
+      "evidence_id": "ev_field_valid_003",
+      "type": "field_performance",
+      "source": "CrUX API",
+      "url": "https://example.com/",
+      "observed_at": "2026-12-13T00:12:00Z",
+      "period": "28-day period ending 2026-12-01",
+      "segment": "mobile",
+      "metric": "CLS",
+      "percentile": 75,
+      "value": 0.06,
+      "unit": "score",
+      "observation": "CrUX mobile p75 CLS is 0.06 for the stated 28-day period.",
+      "limitations": []
+    },
+    {
+      "evidence_id": "ev_lab_001",
+      "type": "lab_performance",
+      "source": "Lighthouse",
+      "url": "https://example.com/",
+      "observed_at": "2026-12-13T00:13:00Z",
+      "segment": "mobile_emulation",
+      "metric": "LCP",
+      "value": 1.8,
+      "unit": "s",
+      "observation": "Lighthouse lab LCP is 1.8 seconds.",
+      "limitations": ["Lab measurement is not field-user data."]
+    },
+    {
+      "evidence_id": "ev_field_rejected_001",
+      "type": "analyst_note",
+      "source": "Audit notes",
+      "url": "https://example.com/",
+      "observed_at": "2026-12-13T00:14:00Z",
+      "observation": "Field data was not collected; Lighthouse lab audit shows LCP 1.8 seconds.",
+      "limitations": ["This statement explicitly says field data was not collected."]
+    }
+  ],
+  "expected_validation": {
+    "status": "pass",
+    "lab_evidence_status": "available",
+    "field_evidence_status": "valid",
+    "field_metrics": [
+      {"metric": "LCP", "percentile": 75, "value": 2.1, "unit": "s", "segment": "mobile"},
+      {"metric": "INP", "percentile": 75, "value": 180, "unit": "ms", "segment": "mobile"},
+      {"metric": "CLS", "percentile": 75, "value": 0.06, "unit": "score", "segment": "mobile"}
+    ],
+    "rejected_evidence": [
+      {
+        "evidence_id": "ev_field_rejected_001",
+        "reason": "The observation explicitly states that field data was not collected; negative wording cannot satisfy the field-evidence gate."
+      }
+    ],
+    "required_fields_missing": [],
+    "validation_errors": [],
+    "human_action_required": false
+  },
+  "error_cases": [
+    {
+      "case_id": "missing_field_period",
+      "change": "Remove period from ev_field_valid_001.",
+      "expected_status": "blocked",
+      "expected_error_code": "FIELD_PERIOD_MISSING",
+      "human_action_required": true
+    },
+    {
+      "case_id": "lab_only",
+      "change": "Remove all field_performance evidence and retain ev_lab_001.",
+      "expected_status": "not_available",
+      "expected_error_code": "FIELD_EVIDENCE_UNAVAILABLE",
+      "human_action_required": true
+    },
+    {
+      "case_id": "threshold_failure",
+      "change": "Set ev_field_valid_001 value to 3.1 seconds.",
+      "expected_status": "fail",
+      "expected_error_code": "LCP_P75_ABOVE_THRESHOLD",
+      "human_action_required": false
+    },
+    {
+      "case_id": "negative_field_statement_only",
+      "change": "Retain only ev_field_rejected_001.",
+      "expected_status": "not_available",
+      "expected_error_code": "NEGATIVE_FIELD_EVIDENCE",
+      "human_action_required": true
+    },
+    {
+      "case_id": "conflicting_field_sources",
+      "change": "Add a second field LCP p75 for the same URL, period, segment, and source with value 4.0 seconds.",
+      "expected_status": "needs_review",
+      "expected_error_code": "CONFLICTING_FIELD_VALUES",
+      "human_action_required": true
+    }
+  ]
+}
