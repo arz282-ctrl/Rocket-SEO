@@ -27,9 +27,9 @@ export function formatAuditMessage({
 
   lines.push(`<b>Weekly SEO Audit</b> · <code>${escapeHtml(url)}</code>`);
   lines.push(
-    `Mode: <b>${escapeHtml(mode)}</b> · ${statusBadge} · ${evidence.load_ms ?? 0}ms${
-      siteId ? ` · Site #${siteId}` : ''
-    }`
+    `Score: <b>${signals.score ?? 0}/100 (${escapeHtml(signals.grade || '—')})</b> · ${statusBadge} · ${
+      evidence.load_ms ?? 0
+    }ms · Mode: <b>${escapeHtml(mode)}</b>${siteId ? ` · Site #${siteId}` : ''}`
   );
   lines.push('');
 
@@ -74,13 +74,13 @@ export function formatAuditMessage({
   if (signals.issues.length || signals.warnings.length) {
     lines.push('');
     lines.push(
-      `<b>Findings</b> (${signals.issues.length} issue(s), ${signals.warnings.length} warning(s))`
+      `<b>Findings</b> (${signals.issues.length} issue(s), ${signals.warnings.length} suggestion(s))`
     );
     for (const item of signals.issues.slice(0, 4)) {
-      lines.push(`• [${escapeHtml(item.code)}] ${escapeHtml(item.summary)}`);
+      lines.push(`• [<code>${escapeHtml(item.code)}</code>] ${escapeHtml(item.summary)}`);
     }
     for (const item of signals.warnings.slice(0, 4)) {
-      lines.push(`• [${escapeHtml(item.code)}] ${escapeHtml(item.summary)}`);
+      lines.push(`• [<code>${escapeHtml(item.code)}</code>] ${escapeHtml(item.summary)}`);
     }
   }
 
@@ -108,13 +108,16 @@ export function formatAuditMessage({
     }
   }
 
-  // Human-in-the-loop proposals
+  // Human-in-the-loop action proposals
   if (proposals.length > 0) {
     lines.push('');
-    lines.push('<b>Proposed Remediations (Awaiting Human Approval)</b>');
+    lines.push('<b>Recommended Actions (Tap Approve for Patch &amp; Verification)</b>');
     for (const p of proposals) {
       lines.push(`• <code>${escapeHtml(p.findingCode)}</code>: ${escapeHtml(p.summary)}`);
     }
+  } else {
+    lines.push('');
+    lines.push('<b>Recommended Actions:</b> None right now — all checked technical signals look healthy.');
   }
 
   lines.push('');
@@ -126,12 +129,30 @@ export function formatAuditMessage({
   return text.length > 3950 ? `${text.slice(0, 3940)}\n...(truncated)` : text;
 }
 
+export function formatApprovedActionPack({ findingCode, summary, fixSnippet, verifyStep }) {
+  const lines = [
+    `<b>Action Approved · <code>${escapeHtml(findingCode)}</code></b>`,
+    escapeHtml(summary),
+  ];
+  if (fixSnippet) {
+    lines.push('', '<b>Ready-to-Apply Patch</b>', `<pre>${escapeHtml(fixSnippet)}</pre>`);
+  }
+  if (verifyStep) {
+    lines.push('', `<b>Post-Fix Verification:</b> ${escapeHtml(verifyStep)}`);
+  }
+  lines.push(
+    '',
+    '<i>Apply the patch to your site/repo, then tap Verify Fix Now to confirm the improvement.</i>'
+  );
+  return lines.join('\n');
+}
+
 export function buildAuditKeyboard({ siteId, approvalRecords }) {
   const rows = [];
   for (const rec of approvalRecords) {
     rows.push([
       { text: `Approve ${rec.findingCode}`, callback_data: `approve:${rec.id}` },
-      { text: `Reject ${rec.findingCode}`, callback_data: `reject:${rec.id}` },
+      { text: `Dismiss ${rec.findingCode}`, callback_data: `reject:${rec.id}` },
     ]);
   }
   if (siteId) {

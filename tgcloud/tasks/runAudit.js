@@ -80,6 +80,8 @@ export default async function ({ siteId = null, chatId, threadId = null, url, mo
         chatId,
         findingCode: proposal.findingCode,
         summary: proposal.summary,
+        fixSnippet: proposal.fixSnippet || null,
+        verifyStep: proposal.verifyStep || null,
         status: 'pending',
       })
       .returning()

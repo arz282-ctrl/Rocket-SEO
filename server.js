@@ -19,7 +19,7 @@ import {
 } from './tgcloud/lib/diff.js';
 import { isLlmConfigured, runLiveAudit } from './tgcloud/lib/prompt.js';
 import { validateReportShape } from './tgcloud/lib/validator.js';
-import { formatAuditMessage, buildAuditKeyboard, escapeHtml } from './tgcloud/lib/format.js';
+import { formatAuditMessage, formatApprovedActionPack, buildAuditKeyboard, escapeHtml } from './tgcloud/lib/format.js';
 import { SECRETS as FILE_SECRETS } from './tgcloud/lib/secrets.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
@@ -75,6 +75,8 @@ db.exec(`
     chat_id INTEGER NOT NULL,
     finding_code TEXT NOT NULL,
     summary TEXT NOT NULL,
+    fix_snippet TEXT,
+    verify_step TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER,
     created_at INTEGER DEFAULT (unixepoch())
@@ -90,11 +92,17 @@ db.exec(`
   );
 `);
 
-// Safe migration for existing DBs created before thread_id was added
-try {
-  db.exec('ALTER TABLE sites ADD COLUMN thread_id INTEGER');
-} catch {
-  // column already exists
+// Safe migrations for existing DBs
+for (const ddl of [
+  'ALTER TABLE sites ADD COLUMN thread_id INTEGER',
+  'ALTER TABLE approvals ADD COLUMN fix_snippet TEXT',
+  'ALTER TABLE approvals ADD COLUMN verify_step TEXT',
+]) {
+  try {
+    db.exec(ddl);
+  } catch {
+    // column already exists
+  }
 }
 
 async function tgApi(method, payload = {}) {
@@ -105,6 +113,14 @@ async function tgApi(method, payload = {}) {
   });
   const data = await res.json();
   if (!data.ok) {
+    if (
+      method === 'sendMessage' &&
+      payload.message_thread_id &&
+      /message thread not found/i.test(data.description || '')
+    ) {
+      const { message_thread_id: _ignored, ...fallbackPayload } = payload;
+      return tgApi(method, fallbackPayload);
+    }
     throw new Error(`Telegram ${method} failed: ${data.description || res.status}`);
   }
   return data.result;
@@ -216,11 +232,19 @@ async function runAuditJob({ siteId = null, chatId, threadId = null, url, mode =
 
     const approvalRecords = [];
     const insertApproval = db.prepare(`
-      INSERT INTO approvals (audit_id, site_id, chat_id, finding_code, summary, status)
-      VALUES (?, ?, ?, ?, ?, 'pending')
+      INSERT INTO approvals (audit_id, site_id, chat_id, finding_code, summary, fix_snippet, verify_step, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
     `);
     for (const proposal of proposals) {
-      const info = insertApproval.run(auditId, siteId, chatId, proposal.findingCode, proposal.summary);
+      const info = insertApproval.run(
+        auditId,
+        siteId,
+        chatId,
+        proposal.findingCode,
+        proposal.summary,
+        proposal.fixSnippet || null,
+        proposal.verifyStep || null
+      );
       approvalRecords.push({
         id: Number(info.lastInsertRowid),
         findingCode: proposal.findingCode,
@@ -518,7 +542,7 @@ async function handleCallbackQuery(callbackQuery) {
   if ((action === 'approve' || action === 'reject') && Number.isInteger(id)) {
     const nextStatus = action === 'approve' ? 'approved' : 'rejected';
     const record = db
-      .prepare('SELECT id, finding_code, summary FROM approvals WHERE id = ? AND chat_id = ?')
+      .prepare('SELECT id, site_id, finding_code, summary, fix_snippet, verify_step FROM approvals WHERE id = ? AND chat_id = ?')
       .get(id, chatId);
     if (!record) {
       await tgApi('answerCallbackQuery', {
@@ -536,12 +560,31 @@ async function handleCallbackQuery(callbackQuery) {
       callback_query_id: callbackQuery.id,
       text: `${record.finding_code} marked ${nextStatus}.`,
     });
-    await tgApi('sendMessage', {
-      chat_id: chatId,
-      ...(threadId ? { message_thread_id: threadId } : {}),
-      text: `Human decision recorded: <code>${escapeHtml(record.finding_code)}</code> → <b>${nextStatus.toUpperCase()}</b>\n${escapeHtml(record.summary)}\n\n<i>Reminder: Changes are never auto-deployed without your explicit PR/merge step.</i>`,
-      parse_mode: 'HTML',
-    });
+    if (nextStatus === 'approved') {
+      const text = formatApprovedActionPack({
+        findingCode: record.finding_code,
+        summary: record.summary,
+        fixSnippet: record.fix_snippet,
+        verifyStep: record.verify_step,
+      });
+      const replyMarkup = record.site_id
+        ? { inline_keyboard: [[{ text: 'Verify Fix Now', callback_data: `reaudit:${record.site_id}` }]] }
+        : undefined;
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text,
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    } else {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: `Dismissed <code>${escapeHtml(record.finding_code)}</code>: ${escapeHtml(record.summary)}`,
+        parse_mode: 'HTML',
+      });
+    }
     return;
   }
 

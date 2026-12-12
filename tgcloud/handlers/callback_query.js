@@ -1,7 +1,7 @@
 import { api, db, tasks } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
 import { approvals, sites } from '../schema.js';
-import { escapeHtml } from '../lib/format.js';
+import { escapeHtml, formatApprovedActionPack } from '../lib/format.js';
 
 export default async function (callbackQuery) {
   const data = String(callbackQuery?.data || '');
@@ -40,12 +40,31 @@ export default async function (callbackQuery) {
       text: `${record.findingCode} marked ${nextStatus}.`,
     });
 
-    await api.sendMessage({
-      chat_id: chatId,
-      ...(threadId ? { message_thread_id: threadId } : {}),
-      text: `Human decision recorded: <code>${escapeHtml(record.findingCode)}</code> → <b>${nextStatus.toUpperCase()}</b>\n${escapeHtml(record.summary)}\n\n<i>Reminder: Changes are never auto-deployed without your explicit PR/merge step.</i>`,
-      parse_mode: 'HTML',
-    });
+    if (nextStatus === 'approved') {
+      const text = formatApprovedActionPack({
+        findingCode: record.findingCode,
+        summary: record.summary,
+        fixSnippet: record.fixSnippet,
+        verifyStep: record.verifyStep,
+      });
+      const replyMarkup = record.siteId
+        ? { inline_keyboard: [[{ text: 'Verify Fix Now', callback_data: `reaudit:${record.siteId}` }]] }
+        : undefined;
+      await api.sendMessage({
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text,
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    } else {
+      await api.sendMessage({
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: `Dismissed <code>${escapeHtml(record.findingCode)}</code>: ${escapeHtml(record.summary)}`,
+        parse_mode: 'HTML',
+      });
+    }
     return;
   }
 

@@ -30,7 +30,7 @@ export const audits = table('audits', {
   createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
 });
 
-// Human-in-the-loop remediation approval queue.
+// Human-in-the-loop remediation approval queue with concrete action patches.
 export const approvals = table('approvals', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   auditId: integer('audit_id').notNull(),
@@ -38,6 +38,8 @@ export const approvals = table('approvals', {
   chatId: integer('chat_id').notNull(),
   findingCode: text('finding_code').notNull(),
   summary: text('summary').notNull(),
+  fixSnippet: text('fix_snippet'),
+  verifyStep: text('verify_step'),
   status: text('status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
   decidedAt: integer('decided_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
