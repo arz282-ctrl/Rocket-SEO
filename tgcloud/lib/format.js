@@ -147,6 +147,52 @@ export function formatApprovedActionPack({ findingCode, summary, fixSnippet, ver
   return lines.join('\n');
 }
 
+export function formatGscSummaryMessage(gsc) {
+  const lines = [
+    `<b>Google Search Console Ingestion</b> · <code>${escapeHtml(gsc.fileName)}</code>`,
+    `Rows: <b>${gsc.rowCount}</b> · Clicks: <b>${gsc.summary.clicks}</b> · Impressions: <b>${gsc.summary.impressions}</b> · Avg CTR: <b>${(
+      gsc.summary.overallCtr * 100
+    ).toFixed(2)}%</b>`,
+  ];
+
+  if (gsc.lowCtrWins.length > 0) {
+    lines.push('', '<b>High-Impression, Low-CTR Quick Wins</b>');
+    for (const r of gsc.lowCtrWins.slice(0, 4)) {
+      const label = r.query || r.page || '(row)';
+      lines.push(
+        `• <code>${escapeHtml(label.slice(0, 60))}</code> — ${Math.round(r.impressions)} impr., ${(
+          (r.ctr || 0) * 100
+        ).toFixed(2)}% CTR, pos ${r.position?.toFixed(1) ?? '—'}`
+      );
+    }
+  }
+
+  if (gsc.strikingDistance.length > 0) {
+    lines.push('', '<b>Striking-Distance Rankings (Pos 4–20)</b>');
+    for (const r of gsc.strikingDistance.slice(0, 4)) {
+      const label = r.query || r.page || '(row)';
+      lines.push(
+        `• <code>${escapeHtml(label.slice(0, 60))}</code> — pos ${r.position?.toFixed(1) ?? '—'}, ${Math.round(
+          r.impressions
+        )} impr., ${Math.round(r.clicks || 0)} clicks`
+      );
+    }
+  }
+
+  if (gsc.proposals.length > 0) {
+    lines.push('', '<b>Recommended Actions (Tap Approve for Patch)</b>');
+    for (const p of gsc.proposals) {
+      lines.push(`• <code>${escapeHtml(p.findingCode)}</code>: ${escapeHtml(p.summary)}`);
+    }
+  }
+
+  lines.push(
+    '',
+    '<i>Note: Search Console performance metrics are kept separate from Core Web Vitals field evidence.</i>'
+  );
+  return lines.join('\n');
+}
+
 export function buildAuditKeyboard({ siteId, approvalRecords }) {
   const rows = [];
   for (const rec of approvalRecords) {

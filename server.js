@@ -6,7 +6,11 @@
 // Usage:
 //   TELEGRAM_BOT_TOKEN="your_token" node server.js
 //
-// Never hardcode or commit TELEGRAM_BOT_TOKEN. Rotate it in @BotFather if exposed.
+// Optional env vars:
+//   GITHUB_TOKEN        Fine-grained PAT (Contents + Pull requests: Read & Write) for Draft PRs
+//   OPENAI_API_BASE     OpenAI-compatible endpoint URL for LLM mode
+//   OPENAI_API_KEY      API key for LLM mode
+//   OPENAI_MODEL        Explicit model ID for LLM mode
 
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
@@ -19,7 +23,15 @@ import {
 } from './tgcloud/lib/diff.js';
 import { isLlmConfigured, runLiveAudit } from './tgcloud/lib/prompt.js';
 import { validateReportShape } from './tgcloud/lib/validator.js';
-import { formatAuditMessage, formatApprovedActionPack, buildAuditKeyboard, escapeHtml } from './tgcloud/lib/format.js';
+import {
+  formatAuditMessage,
+  formatApprovedActionPack,
+  formatGscSummaryMessage,
+  buildAuditKeyboard,
+  escapeHtml,
+} from './tgcloud/lib/format.js';
+import { ingestGscCsvText } from './tgcloud/lib/gsc.js';
+import { parseRepoSlug, verifyPublicRepo, openRemediationPr } from './tgcloud/lib/github.js';
 import { SECRETS as FILE_SECRETS } from './tgcloud/lib/secrets.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
@@ -36,6 +48,7 @@ const SECRETS = {
   MAX_COMPLETION_TOKENS: Number(
     process.env.MAX_COMPLETION_TOKENS || FILE_SECRETS.MAX_COMPLETION_TOKENS || 3000
   ),
+  GITHUB_TOKEN: process.env.GITHUB_TOKEN || FILE_SECRETS.GITHUB_TOKEN || '',
 };
 
 const DB_PATH = resolve(process.env.SEO_BOT_DB || './data/seo-auditor.sqlite');
@@ -48,6 +61,7 @@ db.exec(`
     chat_id INTEGER NOT NULL,
     thread_id INTEGER,
     url TEXT NOT NULL,
+    repo_slug TEXT,
     active INTEGER NOT NULL DEFAULT 1,
     mode TEXT NOT NULL DEFAULT 'evidence',
     created_at INTEGER DEFAULT (unixepoch())
@@ -77,6 +91,7 @@ db.exec(`
     summary TEXT NOT NULL,
     fix_snippet TEXT,
     verify_step TEXT,
+    pr_url TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER,
     created_at INTEGER DEFAULT (unixepoch())
@@ -95,8 +110,10 @@ db.exec(`
 // Safe migrations for existing DBs
 for (const ddl of [
   'ALTER TABLE sites ADD COLUMN thread_id INTEGER',
+  'ALTER TABLE sites ADD COLUMN repo_slug TEXT',
   'ALTER TABLE approvals ADD COLUMN fix_snippet TEXT',
   'ALTER TABLE approvals ADD COLUMN verify_step TEXT',
+  'ALTER TABLE approvals ADD COLUMN pr_url TEXT',
 ]) {
   try {
     db.exec(ddl);
@@ -130,7 +147,9 @@ const BOT_COMMANDS = [
   { command: 'start', description: 'Show welcome & command list' },
   { command: 'add', description: 'Track a URL for weekly SEO audits' },
   { command: 'audit', description: 'Run an instant SEO audit on a URL' },
-  { command: 'status', description: 'Check your tracked sites & latest audit status' },
+  { command: 'repo', description: 'Link a public GitHub repo for Draft PRs' },
+  { command: 'gsc', description: 'Ingest a Google Search Console CSV' },
+  { command: 'status', description: 'Check your tracked sites & latest status' },
   { command: 'list', description: 'List tracked URLs' },
   { command: 'history', description: 'View recent audit snapshots & diffs' },
   { command: 'approvals', description: 'View pending remediation approvals' },
@@ -141,11 +160,13 @@ const BOT_COMMANDS = [
 
 const HELP_TEXT = [
   '<b>Weekly SEO Auditor</b>',
-  'Evidence-led technical SEO auditing with week-over-week diffs and human-in-the-loop approval.',
+  'Evidence-led technical SEO auditing with week-over-week diffs, GSC CSV ingestion, and human-approved GitHub Draft PRs.',
   '',
   '<b>Commands</b>',
   '/add &lt;url&gt; — Track a URL for automatic weekly audits + run baseline',
-  '/audit &lt;url&gt; — Run a one-off instant audit (or just paste any URL)',
+  '/audit &lt;url&gt; — Run a one-off instant audit (or paste any URL)',
+  '/repo &lt;site_id&gt; &lt;owner/repo&gt; — Link a public GitHub repo for Draft PRs',
+  '/gsc &lt;csv_url&gt; — Ingest a GSC CSV (or upload any .csv file directly)',
   '/status — Check your tracked sites, latest results &amp; pending approvals',
   '/list — List your tracked URLs',
   '/history &lt;site_id&gt; — View recent audit snapshots &amp; diffs',
@@ -161,6 +182,35 @@ function setPending(chatId, action) {
   db.prepare(
     'INSERT OR REPLACE INTO chat_state (chat_id, pending_action, updated_at) VALUES (?, ?, unixepoch())'
   ).run(chatId, action);
+}
+
+async function processGscCsv(csvText, fileName, chatId, reply) {
+  const gsc = ingestGscCsvText(csvText, { fileName });
+  const approvalRecords = [];
+  const insertApproval = db.prepare(`
+    INSERT INTO approvals (audit_id, site_id, chat_id, finding_code, summary, fix_snippet, verify_step, status)
+    VALUES (0, NULL, ?, ?, ?, ?, ?, 'pending')
+  `);
+  for (const p of gsc.proposals) {
+    const info = insertApproval.run(
+      chatId,
+      p.findingCode,
+      p.summary,
+      p.fixSnippet || null,
+      p.verifyStep || null
+    );
+    approvalRecords.push({
+      id: Number(info.lastInsertRowid),
+      findingCode: p.findingCode,
+      summary: p.summary,
+    });
+  }
+  const replyMarkup = buildAuditKeyboard({ siteId: null, approvalRecords });
+  await reply({
+    text: formatGscSummaryMessage(gsc),
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
 }
 
 async function runAuditJob({ siteId = null, chatId, threadId = null, url, mode = 'evidence' }) {
@@ -280,8 +330,7 @@ async function runAuditJob({ siteId = null, chatId, threadId = null, url, mode =
 async function handleMessage(message) {
   const chatId = message?.chat?.id;
   const threadId = message?.message_thread_id ?? null;
-  const text = (message?.text || '').trim();
-  if (!chatId || !text) return;
+  if (!chatId) return;
 
   const reply = (payload) =>
     tgApi('sendMessage', {
@@ -289,6 +338,24 @@ async function handleMessage(message) {
       ...(threadId ? { message_thread_id: threadId } : {}),
       ...payload,
     });
+
+  // Handle direct GSC .csv file uploads
+  if (message.document && /\.csv$/i.test(message.document.file_name || '')) {
+    try {
+      await reply({ text: `Ingesting ${message.document.file_name}...` });
+      const fileInfo = await tgApi('getFile', { file_id: message.document.file_id });
+      const fileRes = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fileInfo.file_path}`);
+      if (!fileRes.ok) throw new Error(`HTTP ${fileRes.status} downloading CSV`);
+      const csvText = await fileRes.text();
+      await processGscCsv(csvText, message.document.file_name, chatId, reply);
+    } catch (err) {
+      await reply({ text: `GSC CSV error: ${err.message}` });
+    }
+    return;
+  }
+
+  const text = (message?.text || '').trim();
+  if (!text) return;
 
   const parts = text.split(/\s+/);
   let cmd = parts[0].startsWith('/') ? parts[0].split('@')[0].toLowerCase() : null;
@@ -305,7 +372,9 @@ async function handleMessage(message) {
       cmd = '/audit';
       arg1 = parts[0];
     } else {
-      await reply({ text: 'Paste any URL to audit it, or send /help to see all commands.' });
+      await reply({
+        text: 'Paste any URL to audit it, upload a GSC .csv file, or send /help to see all commands.',
+      });
       return;
     }
   } else {
@@ -379,19 +448,67 @@ async function handleMessage(message) {
     return;
   }
 
+  if (cmd === '/repo') {
+    const siteId = Number(arg1);
+    if (!Number.isInteger(siteId) || siteId <= 0 || !arg2) {
+      await reply({ text: 'Usage: /repo <site_id> <owner/repo or GitHub URL>' });
+      return;
+    }
+    const site = db
+      .prepare('SELECT id, url FROM sites WHERE id = ? AND chat_id = ? AND active = 1')
+      .get(siteId, chatId);
+    if (!site) {
+      await reply({ text: `Site #${siteId} not found. Run /list to check your site IDs.` });
+      return;
+    }
+    try {
+      const slug = parseRepoSlug(arg2);
+      const repo = await verifyPublicRepo(slug, fetch, SECRETS.GITHUB_TOKEN);
+      db.prepare('UPDATE sites SET repo_slug = ? WHERE id = ?').run(repo.fullName, siteId);
+      await reply({
+        text: `Linked Site #${siteId} to <code>${escapeHtml(repo.fullName)}</code> (default branch: <code>${escapeHtml(repo.defaultBranch)}</code>).\n\nApproved fixes for this site will now show an <b>Open Draft PR</b> button.`,
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      await reply({ text: `Could not link repo: ${err.message}` });
+    }
+    return;
+  }
+
+  if (cmd === '/gsc') {
+    if (!arg1) {
+      await reply({
+        text: 'Upload a Google Search Console .csv file directly to this chat, or pass a raw CSV URL:\n/gsc https://.../gsc.csv',
+      });
+      return;
+    }
+    try {
+      const csvUrl = normalizeUrl(arg1);
+      const res = await fetch(csvUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status} fetching CSV`);
+      const csvText = await res.text();
+      await processGscCsv(csvText, csvUrl.split('/').pop() || 'gsc.csv', chatId, reply);
+    } catch (err) {
+      await reply({ text: `GSC CSV error: ${err.message}` });
+    }
+    return;
+  }
+
   if (cmd === '/status') {
     const activeSites = db
-      .prepare('SELECT id, url, mode FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
+      .prepare('SELECT id, url, mode, repo_slug FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
       .all(chatId);
-    const pendingCount = db
-      .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE chat_id = ? AND status = 'pending'")
-      .get(chatId)?.cnt ?? 0;
+    const pendingCount =
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE chat_id = ? AND status = 'pending'")
+        .get(chatId)?.cnt ?? 0;
 
     const lines = [
       '<b>Your Weekly SEO Auditor Status</b>',
       `• Tracked sites: <b>${activeSites.length}</b>`,
       `• Pending approvals: <b>${pendingCount}</b>`,
       `• LLM mode available: <b>${isLlmConfigured(SECRETS) ? 'Yes' : 'No (evidence-only)'}</b>`,
+      `• GitHub PRs enabled: <b>${SECRETS.GITHUB_TOKEN ? 'Yes' : 'No (set GITHUB_TOKEN)'}</b>`,
       '• Weekly sweep: <b>Mondays 03:00 UTC (09:00 UTC+6)</b>',
     ];
 
@@ -402,9 +519,10 @@ async function handleMessage(message) {
           .prepare('SELECT status_code, issue_count, warning_count FROM audits WHERE site_id = ? ORDER BY id DESC LIMIT 1')
           .get(s.id);
         const statusStr = last
-          ? `HTTP ${last.status_code ?? 'ERR'} · ${last.issue_count} issue(s), ${last.warning_count} warning(s)`
+          ? `HTTP ${last.status_code ?? 'ERR'} · ${last.issue_count} issue(s), ${last.warning_count} suggestion(s)`
           : 'no audit yet';
-        lines.push(`• <b>#${s.id}</b> ${escapeHtml(s.url)} — ${escapeHtml(statusStr)}`);
+        const repoStr = s.repo_slug ? ` · repo: ${s.repo_slug}` : '';
+        lines.push(`• <b>#${s.id}</b> ${escapeHtml(s.url)} — ${escapeHtml(statusStr)}${escapeHtml(repoStr)}`);
       }
     } else {
       lines.push('', 'Paste any URL or send /add https://example.com to start tracking.');
@@ -416,7 +534,7 @@ async function handleMessage(message) {
 
   if (cmd === '/list') {
     const rows = db
-      .prepare('SELECT id, url, mode FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
+      .prepare('SELECT id, url, mode, repo_slug FROM sites WHERE chat_id = ? AND active = 1 ORDER BY id ASC')
       .all(chatId);
     if (!rows.length) {
       await reply({ text: 'No sites tracked yet. Add one with /add https://example.com' });
@@ -424,7 +542,8 @@ async function handleMessage(message) {
     }
     const lines = ['<b>Tracked Sites</b>'];
     for (const r of rows) {
-      lines.push(`• <b>#${r.id}</b> [${escapeHtml(r.mode)}] ${escapeHtml(r.url)}`);
+      const repoTag = r.repo_slug ? ` · <code>${escapeHtml(r.repo_slug)}</code>` : '';
+      lines.push(`• <b>#${r.id}</b> [${escapeHtml(r.mode)}] ${escapeHtml(r.url)}${repoTag}`);
     }
     await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
     return;
@@ -477,7 +596,7 @@ async function handleMessage(message) {
     const lines = [`<b>Recent Audits for Site #${siteId}</b>`];
     for (const r of rows) {
       lines.push(
-        `• Run #${r.id} · HTTP ${r.status_code ?? 'ERR'} · ${r.issue_count} issue(s), ${r.warning_count} warning(s) · ${escapeHtml(r.diff_summary || '—')}`
+        `• Run #${r.id} · HTTP ${r.status_code ?? 'ERR'} · ${r.issue_count} issue(s), ${r.warning_count} suggestion(s) · ${escapeHtml(r.diff_summary || '—')}`
       );
     }
     await reply({ text: lines.join('\n'), parse_mode: 'HTML' });
@@ -527,7 +646,9 @@ async function handleMessage(message) {
     return;
   }
 
-  await reply({ text: 'Paste any URL to audit it, or send /help to see available commands.' });
+  await reply({
+    text: 'Paste any URL to audit it, upload a GSC .csv file, or send /help to see available commands.',
+  });
 }
 
 async function handleCallbackQuery(callbackQuery) {
@@ -535,6 +656,13 @@ async function handleCallbackQuery(callbackQuery) {
   const chatId = callbackQuery?.message?.chat?.id;
   const threadId = callbackQuery?.message?.message_thread_id ?? null;
   if (!chatId || !data) return;
+
+  const send = (payload) =>
+    tgApi('sendMessage', {
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      ...payload,
+    });
 
   const [action, rawId] = data.split(':');
   const id = Number(rawId);
@@ -560,28 +688,115 @@ async function handleCallbackQuery(callbackQuery) {
       callback_query_id: callbackQuery.id,
       text: `${record.finding_code} marked ${nextStatus}.`,
     });
+
     if (nextStatus === 'approved') {
+      let linkedRepo = null;
+      if (record.site_id) {
+        const site = db.prepare('SELECT repo_slug FROM sites WHERE id = ?').get(record.site_id);
+        linkedRepo = site?.repo_slug || null;
+      }
+
       const text = formatApprovedActionPack({
         findingCode: record.finding_code,
         summary: record.summary,
         fixSnippet: record.fix_snippet,
         verifyStep: record.verify_step,
       });
-      const replyMarkup = record.site_id
-        ? { inline_keyboard: [[{ text: 'Verify Fix Now', callback_data: `reaudit:${record.site_id}` }]] }
-        : undefined;
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        ...(threadId ? { message_thread_id: threadId } : {}),
+
+      const buttonRow = [];
+      if (linkedRepo) {
+        buttonRow.push({ text: `Open Draft PR (${linkedRepo})`, callback_data: `openpr:${record.id}` });
+      }
+      if (record.site_id) {
+        buttonRow.push({ text: 'Verify Fix Now', callback_data: `reaudit:${record.site_id}` });
+      }
+
+      await send({
         text,
         parse_mode: 'HTML',
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        ...(buttonRow.length ? { reply_markup: { inline_keyboard: [buttonRow] } } : {}),
       });
     } else {
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        ...(threadId ? { message_thread_id: threadId } : {}),
+      await send({
         text: `Dismissed <code>${escapeHtml(record.finding_code)}</code>: ${escapeHtml(record.summary)}`,
+        parse_mode: 'HTML',
+      });
+    }
+    return;
+  }
+
+  if (action === 'openpr' && Number.isInteger(id)) {
+    const record = db
+      .prepare(
+        'SELECT id, site_id, finding_code, summary, fix_snippet, verify_step, pr_url FROM approvals WHERE id = ? AND chat_id = ?'
+      )
+      .get(id, chatId);
+
+    if (!record || !record.site_id) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'Approval or linked site not found.',
+      });
+      return;
+    }
+
+    const site = db
+      .prepare('SELECT id, url, repo_slug FROM sites WHERE id = ? AND chat_id = ?')
+      .get(record.site_id, chatId);
+
+    if (!site?.repo_slug) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'No GitHub repo linked. Use /repo <site_id> <owner/repo> first.',
+      });
+      return;
+    }
+
+    if (record.pr_url) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'PR already opened for this approval.',
+      });
+      await send({ text: `Draft PR already open: ${record.pr_url}` });
+      return;
+    }
+
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: `Opening Draft PR on ${site.repo_slug}...`,
+    });
+
+    try {
+      const pr = await openRemediationPr(
+        {
+          slug: site.repo_slug,
+          siteUrl: site.url,
+          findingCode: record.finding_code,
+          summary: record.summary,
+          fixSnippet: record.fix_snippet,
+          verifyStep: record.verify_step,
+          approvalId: record.id,
+        },
+        SECRETS.GITHUB_TOKEN,
+        fetch
+      );
+
+      db.prepare('UPDATE approvals SET pr_url = ? WHERE id = ?').run(pr.prUrl, record.id);
+
+      await send({
+        text: [
+          `<b>Draft PR Opened</b> on <code>${escapeHtml(site.repo_slug)}</code>`,
+          `• PR #${pr.prNumber}: ${escapeHtml(pr.prUrl)}`,
+          `• Branch: <code>${escapeHtml(pr.branchName)}</code>`,
+          `• File: <code>${escapeHtml(pr.targetPath)}</code>`,
+          '',
+          '<i>Review and merge manually on GitHub when ready.</i>',
+        ].join('\n'),
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      await send({
+        text: `Could not open PR on <code>${escapeHtml(site.repo_slug)}</code>:\n${escapeHtml(err.message)}`,
         parse_mode: 'HTML',
       });
     }
@@ -652,7 +867,7 @@ async function pollLoop() {
       isLlmConfigured(SECRETS)
         ? `enabled (${SECRETS.OPENAI_MODEL})`
         : 'evidence-only (no LLM key configured)'
-    }`
+    } | GitHub Draft PRs: ${SECRETS.GITHUB_TOKEN ? 'enabled' : 'set GITHUB_TOKEN to enable'}`
   );
   startWeeklyScheduler();
 

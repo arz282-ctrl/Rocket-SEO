@@ -7,6 +7,7 @@ export const sites = table('sites', {
   chatId: integer('chat_id').notNull(),
   threadId: integer('thread_id'),
   url: text('url').notNull(),
+  repoSlug: text('repo_slug'), // Optional GitHub owner/repo linked to this site
   active: integer('active').notNull().default(1),
   mode: text('mode').notNull().default('evidence'), // 'evidence' | 'llm'
   createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
@@ -40,6 +41,7 @@ export const approvals = table('approvals', {
   summary: text('summary').notNull(),
   fixSnippet: text('fix_snippet'),
   verifyStep: text('verify_step'),
+  prUrl: text('pr_url'),
   status: text('status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
   decidedAt: integer('decided_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),

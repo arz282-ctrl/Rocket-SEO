@@ -1,10 +1,12 @@
-import { api, db, tasks } from 'sdk';
+import { api, db, fetch, tasks } from 'sdk';
 import { eq, and, desc, sql } from 'sdk/db';
 import { sites, audits, approvals, chatState } from '../schema.js';
 import { normalizeUrl } from '../lib/evidence.js';
 import { isLlmConfigured } from '../lib/prompt.js';
 import { SECRETS } from '../lib/secrets.js';
-import { escapeHtml } from '../lib/format.js';
+import { escapeHtml, formatGscSummaryMessage, buildAuditKeyboard } from '../lib/format.js';
+import { parseRepoSlug, verifyPublicRepo } from '../lib/github.js';
+import { ingestGscCsvText } from '../lib/gsc.js';
 
 const HELP_TEXT = [
   '<b>Weekly SEO Auditor (Telegram Serverless)</b>',
@@ -13,6 +15,8 @@ const HELP_TEXT = [
   '<b>Commands</b>',
   '/add &lt;url&gt; — Track a URL for automatic weekly audits + run baseline',
   '/audit &lt;url&gt; — Run a one-off instant audit (or just paste any URL)',
+  '/repo &lt;site_id&gt; &lt;owner/repo&gt; — Link a public GitHub repo for human-approved Draft PRs',
+  '/gsc &lt;csv_url&gt; — Ingest a Google Search Console CSV (or upload a .csv file)',
   '/status — Check your tracked sites, latest results &amp; pending approvals',
   '/list — List your tracked URLs',
   '/history &lt;site_id&gt; — View recent audit snapshots &amp; diffs',
@@ -155,6 +159,77 @@ export default async function (message) {
     });
 
     await reply({ text: `Queued ${mode} audit for ${url}...` });
+    return;
+  }
+
+  if (cmd === '/repo') {
+    const siteId = Number(arg1);
+    if (!Number.isInteger(siteId) || siteId <= 0 || !arg2) {
+      await reply({ text: 'Usage: /repo <site_id> <owner/repo or GitHub URL>' });
+      return;
+    }
+    const site = await db
+      .select()
+      .from(sites)
+      .where(and(eq(sites.id, siteId), eq(sites.chatId, chatId), eq(sites.active, 1)))
+      .get();
+    if (!site) {
+      await reply({ text: `Site #${siteId} not found. Run /list to check your site IDs.` });
+      return;
+    }
+    try {
+      const slug = parseRepoSlug(arg2);
+      const repo = await verifyPublicRepo(slug, fetch, SECRETS.GITHUB_TOKEN);
+      await db.update(sites).set({ repoSlug: repo.fullName }).where(eq(sites.id, siteId)).run();
+      await reply({
+        text: `Linked Site #${siteId} to <code>${escapeHtml(repo.fullName)}</code> (default branch: <code>${escapeHtml(repo.defaultBranch)}</code>).\n\nApproved fixes for this site will now show an <b>Open Draft PR</b> button.`,
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      await reply({ text: `Could not link repo: ${err.message}` });
+    }
+    return;
+  }
+
+  if (cmd === '/gsc') {
+    if (!arg1) {
+      await reply({ text: 'Upload a Google Search Console .csv file directly, or pass a raw CSV URL: /gsc https://.../gsc.csv' });
+      return;
+    }
+    try {
+      const csvUrl = normalizeUrl(arg1);
+      const res = await fetch(csvUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status} fetching CSV`);
+      const csvText = await res.text();
+      const gsc = ingestGscCsvText(csvText, { fileName: csvUrl.split('/').pop() || 'gsc.csv' });
+
+      const approvalRecords = [];
+      for (const p of gsc.proposals) {
+        const [rec] = await db
+          .insert(approvals)
+          .values({
+            auditId: 0,
+            siteId: null,
+            chatId,
+            findingCode: p.findingCode,
+            summary: p.summary,
+            fixSnippet: p.fixSnippet || null,
+            verifyStep: p.verifyStep || null,
+            status: 'pending',
+          })
+          .returning()
+          .run();
+        approvalRecords.push(rec);
+      }
+      const replyMarkup = buildAuditKeyboard({ siteId: null, approvalRecords });
+      await reply({
+        text: formatGscSummaryMessage(gsc),
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    } catch (err) {
+      await reply({ text: `GSC CSV error: ${err.message}` });
+    }
     return;
   }
 
