@@ -9,9 +9,11 @@ __pycache__/
 .pytest_cache/
 
 # Local environment & generated outputs
+.vercel
 .env
 .env.*
 data/
 *.jsonl
 artifacts/
 .DS_Store
+.env*

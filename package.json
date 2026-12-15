@@ -5,19 +5,25 @@
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
-    "start": "node server.js",
+    "start": "node scripts/local-server.js",
     "login": "tgcloud login",
     "status": "tgcloud status",
     "diff": "tgcloud diff",
     "deploy": "tgcloud push",
     "migrate": "tgcloud migrate",
-    "check:bot": "node --check server.js && node --check tgcloud/schema.js && node --check tgcloud/handlers/message.js && node --check tgcloud/handlers/callback_query.js && node --check tgcloud/tasks/runAudit.js && node --check tgcloud/tasks/weeklySweep.js",
+    "check:bot": "node --check scripts/local-server.js && node --check tgcloud/schema.js && node --check tgcloud/handlers/message.js && node --check tgcloud/handlers/callback_query.js && node --check tgcloud/tasks/runAudit.js && node --check tgcloud/tasks/weeklySweep.js",
+    "check:vercel": "node --check lib/store.js && node --check lib/bot.js && node --check api/webhook.js && node --check api/weekly-sweep.js && node --check api/health.js",
     "test:py": "python3 -m py_compile dist/skills/technical-seo-audit/scripts/seo_audit_runner.py"
   },
   "devDependencies": {
     "@tgcloud/cli": "^0.3.0"
+  },
+  "dependencies": {
+    "@vercel/blob": "^2.9.0",
+    "@vercel/functions": "^4.0.1",
+    "@vercel/schedules": "^0.0.4"
   }
 }

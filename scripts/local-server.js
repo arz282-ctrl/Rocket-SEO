@@ -15,24 +15,24 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { normalizeUrl, fetchUrlEvidence } from './tgcloud/lib/evidence.js';
+import { normalizeUrl, fetchUrlEvidence } from '../tgcloud/lib/evidence.js';
 import {
   evaluateDeterministicSignals,
   compareAudits,
   buildRemediationProposals,
-} from './tgcloud/lib/diff.js';
-import { isLlmConfigured, runLiveAudit } from './tgcloud/lib/prompt.js';
-import { validateReportShape } from './tgcloud/lib/validator.js';
+} from '../tgcloud/lib/diff.js';
+import { isLlmConfigured, runLiveAudit } from '../tgcloud/lib/prompt.js';
+import { validateReportShape } from '../tgcloud/lib/validator.js';
 import {
   formatAuditMessage,
   formatApprovedActionPack,
   formatGscSummaryMessage,
   buildAuditKeyboard,
   escapeHtml,
-} from './tgcloud/lib/format.js';
-import { ingestGscCsvText } from './tgcloud/lib/gsc.js';
-import { parseRepoSlug, verifyPublicRepo, openRemediationPr } from './tgcloud/lib/github.js';
-import { SECRETS as FILE_SECRETS } from './tgcloud/lib/secrets.js';
+} from '../tgcloud/lib/format.js';
+import { ingestGscCsvText } from '../tgcloud/lib/gsc.js';
+import { parseRepoSlug, verifyPublicRepo, openRemediationPr } from '../tgcloud/lib/github.js';
+import { SECRETS as FILE_SECRETS } from '../tgcloud/lib/secrets.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 if (!BOT_TOKEN) {

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rocket-SEO · Weekly SEO Auditor Agent</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0d12;
+        --card: #121621;
+        --border: #232a3b;
+        --text: #e6eaf2;
+        --muted: #8f9bb3;
+        --accent: #38bdf8;
+        --ok: #22c55e;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+      main {
+        width: 100%;
+        max-width: 680px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 28px;
+      }
+      h1 { margin: 0 0 8px; font-size: 24px; }
+      p { margin: 0 0 18px; color: var(--muted); line-height: 1.5; }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        background: rgba(34, 197, 94, 0.12);
+        color: var(--ok);
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 18px;
+      }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 12px;
+        margin-bottom: 20px;
+      }
+      .stat {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 12px 14px;
+      }
+      .stat .label { font-size: 12px; color: var(--muted); }
+      .stat .value { font-size: 18px; font-weight: 600; margin-top: 4px; }
+      code {
+        background: rgba(56, 189, 248, 0.12);
+        color: var(--accent);
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+      ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.7; }
+      a { color: var(--accent); text-decoration: none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="pill"><span class="dot"></span><span id="status-text">Checking live backend…</span></div>
+      <h1>Rocket-SEO · Weekly SEO Auditor</h1>
+      <p>
+        Cloud-hosted evidence-led technical SEO agent &amp; Telegram bot (<code>@rocketseobot</code>) running on Vercel Fluid Compute, Vercel Private Blob, and Vercel Schedules.
+      </p>
+      <div class="grid" id="stats">
+        <div class="stat"><div class="label">Tracked Sites</div><div class="value" id="sites">—</div></div>
+        <div class="stat"><div class="label">Total Audits</div><div class="value" id="audits">—</div></div>
+        <div class="stat"><div class="label">LLM Mode</div><div class="value" id="llm">—</div></div>
+        <div class="stat"><div class="label">GitHub PRs</div><div class="value" id="gh">—</div></div>
+      </div>
+      <p style="margin-bottom: 8px; color: var(--text); font-weight: 600;">Telegram Commands</p>
+      <ul>
+        <li><code>/add &lt;url&gt;</code> — Track a URL for weekly Monday audits + baseline</li>
+        <li><code>/audit &lt;url&gt;</code> — Run an instant evidence or LLM-powered audit</li>
+        <li><code>/repo &lt;site_id&gt; &lt;owner/repo&gt;</code> — Link GitHub repo for human-approved Draft PRs</li>
+        <li><code>/gsc &lt;csv_url&gt;</code> or upload a <code>.csv</code> — Ingest Google Search Console performance data</li>
+        <li><code>/status</code>, <code>/list</code>, <code>/history</code>, <code>/approvals</code>, <code>/mode</code>, <code>/sweep</code></li>
+      </ul>
+      <p style="margin-top: 18px; margin-bottom: 0; font-size: 13px;">
+        Live health endpoint: <a href="/api/health">/api/health</a>
+      </p>
+    </main>
+    <script>
+      fetch('/api/health')
+        .then((r) => r.json())
+        .then((d) => {
+          document.getElementById('status-text').textContent = d.ok
+            ? `Live on ${d.runtime} · ${d.storage}`
+            : 'Degraded';
+          document.getElementById('sites').textContent = d.counts?.activeSites ?? 0;
+          document.getElementById('audits').textContent = d.counts?.totalAudits ?? 0;
+          document.getElementById('llm').textContent = d.llmConfigured ? d.llmModel : 'Evidence-only';
+          document.getElementById('gh').textContent = d.githubConfigured ? 'Enabled' : 'Disabled';
+        })
+        .catch(() => {
+          document.getElementById('status-text').textContent = 'Health check unavailable';
+        });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "functions": {
+    "api/webhook.js": {
+      "maxDuration": 300
+    },
+    "api/weekly-sweep.js": {
+      "maxDuration": 300,
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "weekly-seo-sweep": {
+      "schedule": "0 3 * * 1",
+      "function": "api/weekly-sweep"
+    }
+  }
+}
